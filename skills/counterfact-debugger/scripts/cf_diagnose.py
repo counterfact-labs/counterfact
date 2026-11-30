@@ -53,6 +53,8 @@ def _resolve(ref: str, what: str):
         _die(f"--{what} must be 'module:function', got {ref!r}")
     mod_name, attr = ref.split(":", 1)
     try:
+        # The local CLI caller chooses trusted pipeline code via --factory/--registry.
+        # nosemgrep: python.lang.security.audit.non-literal-import.non-literal-import
         mod = importlib.import_module(mod_name)
     except Exception as e:  # noqa: BLE001
         _die(f"could not import module {mod_name!r} for --{what}: {e}")
