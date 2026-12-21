@@ -123,15 +123,17 @@ Read `reference/failure-taxonomy.md` and `reference/reading-attribution.md`, the
 
 ### 6. Propose the fix, then VERIFY
 Apply the smallest change that addresses the culprit named in step 5. Then re-diagnose and
-confirm baseline quality rose and that agent's negative contribution shrank. For a positive
-culprit, check its `per_classifier_shapley` on the classifiers failing in the baseline:
-at least one must improve and none may worsen. Missing data mean its movement cannot be judged.
+confirm baseline quality rose with no new agent regressions. A negative culprit's drag must
+shrink; for a positive culprit, compare mean baseline-run classifier scores on the baseline's
+failing classifiers (or those below 0.8 if none failed): at least one must rise and none may fall.
+A candidate reporting `quality_gate` or `no_failure` resolves either culprit's movement.
+Missing scores or agent evidence mean movement cannot be judged.
 ```bash
 python scripts/verify.py --baseline report.json --candidate report_after.json --agent NAME
 ```
 (Replace `NAME` with the culprit named in step 5; generate `report_after.json` by re-running
-step 4 after the edit.) Report the before/after
-deltas. If the culprit's score didn't move, the fix was wrong — say so and iterate.
+step 4 after the edit.) Report the before/after deltas. If movement cannot be judged, gather
+the missing evidence; if the scores did not improve, revise the fix and iterate.
 
 ## Reference (read on demand)
 - `reference/practical-limits.md` — the four frictions and how to handle them. Read first.

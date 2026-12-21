@@ -6,8 +6,8 @@ agent and re-run cf_diagnose.py to produce a second report, this script compares
 the two and tells you whether the fix did what it was supposed to:
 
   - baseline quality went UP
-  - the named agent's negative drag shrank, or its contribution improved on the
-    baseline's failing classifiers when its overall Shapley value was positive
+  - the named agent's negative drag shrank, or baseline weak classifier scores
+    improved for a positive culprit, or the candidate reports no failure
   - no other agent's contribution got dramatically worse (regression check)
 
 Usage:
@@ -55,22 +55,36 @@ def _blamed_agent(report: dict) -> str | None:
     return min(shap.items(), key=lambda kv: kv[1])[0] if shap else None
 
 
-def _classifier_movement(base: dict, cand: dict, agent: str) -> bool | None:
-    """Require a gain on a baseline failure, with no loss on the others.
+def _baseline_classifier_scores(report: dict) -> dict[str, float]:
+    """Average raw classifier scores from unperturbed runs in report JSON."""
+    scores: dict[str, list[float]] = {}
+    for run in report.get("simulation_details") or []:
+        if run.get("is_baseline"):
+            for result in run.get("classifier_results") or []:
+                if result.get("score") is not None:
+                    scores.setdefault(result["name"], []).append(result["score"])
+    return {name: sum(values) / len(values) for name, values in scores.items()}
 
-    Missing attribution is unknown, not a zero contribution or an improvement.
+
+def _classifier_movement(base: dict, cand: dict, agent: str) -> bool | None:
+    """Require a raw score gain on a baseline weakness, with no loss on others.
+
+    Per-classifier attribution shares are normalized separately in each report;
+    LOO also uses the opposite sign to Shapley. Neither compares raw quality.
     """
-    failing = (base.get("classification") or {}).get("failing_classifiers") or []
-    if not failing:
+    before = _baseline_classifier_scores(base)
+    after = _baseline_classifier_scores(cand)
+    # Older reports omit the quality gate; use diagnostics' default of 0.8 then.
+    gate = base.get("quality_gate", (base.get("simulation_results_summary") or {}).get("quality_gate", 0.8))
+    weak = (base.get("classification") or {}).get("failing_classifiers") or [
+        name for name, score in before.items() if score < gate
+    ]
+    if not weak or any(name not in before or name not in after for name in weak):
         return None
     deltas = []
-    for classifier in failing:
-        before = ((base.get("per_classifier_shapley") or {}).get(classifier) or {}).get(agent)
-        after = ((cand.get("per_classifier_shapley") or {}).get(classifier) or {}).get(agent)
-        if before is None or after is None:
-            return None
-        print(f"  {classifier} / {agent}: {before:+.3f} -> {after:+.3f}")
-        deltas.append(after - before)
+    for classifier in weak:
+        print(f"  {classifier} baseline score ({agent} fix): {before[classifier]:.3f} -> {after[classifier]:.3f}")
+        deltas.append(after[classifier] - before[classifier])
     return all(d >= 0 for d in deltas) and any(d > 0 for d in deltas)
 
 
@@ -111,10 +125,16 @@ def main() -> None:
 
     movement: bool | None = drag_reduced
     if args.agent is not None:
-        if agent is None or agent not in sb or agent not in sc:
+        if agent is None or agent not in sb:
             movement = None
+        elif (cand.get("attribution_method") == "quality_gate"
+              or (cand.get("classification") or {}).get("failure_type") == "no_failure"):
+            movement = True
+            print(f"  {agent}'s movement resolved: candidate reports quality_gate or no_failure.")
         elif shap_before >= 0:
             movement = _classifier_movement(base, cand, agent)
+        elif agent not in sc:
+            movement = None
 
     # Regression check: did any agent get a much worse drag than before?
     regressions = []
@@ -135,9 +155,9 @@ def main() -> None:
         if not quality_up:
             print("  - baseline quality did not rise meaningfully")
         if movement is None:
-            print(f"  - {agent}'s movement cannot be judged; attribution data are missing")
+            print(f"  - {agent}'s movement cannot be judged; baseline classifier scores or agent attribution are missing")
         elif not movement and shap_before >= 0:
-            print(f"  - {agent}'s contributions on baseline failing classifiers did not improve")
+            print(f"  - {agent}'s baseline weak classifier scores did not improve")
         elif not movement:
             print(f"  - {agent}'s negative contribution did not shrink")
         if regressions:

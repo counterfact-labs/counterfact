@@ -44,8 +44,7 @@ Not for a one-off script or a throwaway prototype; the overhead only pays for it
 |---|---|
 | Starting a task | New worktree and branch; brief names the files, the tests, and what not to touch |
 | Review fails | Fix round from the review's findings only; rerun review on the new diff |
-| Second failed round on the same rule | Stop; find every place that answers the question; move it to one owner first |
-| Two failed fix rounds on any workstream | Supervisor stops and leaves a note to consolidate the rule in one owner |
+| Two failed fix rounds on a workstream | Stop and leave a consolidation note; find every place that answers the rule and move it to one owner first |
 | PR conflicts with the base branch | Merge the base in, rerun every check, then review the merge diff |
 | PR is green and reviewed | Merge in plan order, gating the merge on the check result in the same command |
 | Change is visible to users | Screenshot before and after; wait for explicit approval of that change |

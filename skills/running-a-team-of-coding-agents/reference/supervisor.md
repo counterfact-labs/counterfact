@@ -61,27 +61,46 @@ while :; do
       *pending*|"") continue ;;                              # wait for CI
       pass|pass,skipping|skipping,pass)
         review=$(ls "$s"/review-r*.md 2>/dev/null | sort -V | tail -n 1)
-        [ -n "$review" ] && [ "$(head -n 1 "$review")" = "VERDICT: PASS" ] || continue
-        [ -e "$s/merge-watcher" ] || { touch "$s/merge-watcher"; tmux new -d -s "merge-$name" "bash $ROOT/merge-on-green.sh $pr"; } ;;
-      *)
-        if [ "$n" -ge 2 ]; then
-          echo "Two failed fix rounds; consolidate the rule in one owner before resuming" > "$s/BLOCKED"
-          note "$name BLOCKED"; continue
-        fi
-        echo $((n+1)) > "$s/attempts"; note "$name: fix round $((n+1))"
-        bash "$ROOT/fix-round.sh" "$name" ;;                  # builder fixes, reviewer re-reviews, script commits
+        [ -n "$review" ] || continue                         # no review yet: wait
+        verdict=$(head -n 1 "$review" 2>/dev/null)
+        if [ "$verdict" = "VERDICT: PASS" ]; then
+          [ -e "$s/merge-watcher" ] || { touch "$s/merge-watcher"; tmux new -d -s "merge-$name" "bash \"$ROOT/merge-on-green.sh\" \"$pr\" \"$s\""; }
+          continue
+        fi ;;                                               # FIX or malformed verdict: fix round
     esac
+    if [ "$n" -ge 2 ]; then
+      echo "Two failed fix rounds; consolidate the rule in one owner before resuming" > "$s/BLOCKED"
+      note "$name BLOCKED"; continue
+    fi
+    echo $((n+1)) > "$s/attempts"; note "$name: fix round $((n+1))"
+    bash "$ROOT/fix-round.sh" "$name"                        # builder fixes, reviewer re-reviews, script commits
   done
   sleep 600
 done
 ```
 
 The latest `state/review-rN.md` must start with `VERDICT: PASS`, as in `roles-and-briefs.md`.
-The merge watcher re-reads the checks and the human's `human-approved` label immediately
-before merging and requires both in the same command:
+A track with no review file waits; a missing or malformed verdict starts a fix round
+under the same two-round limit. The merge watcher takes the PR and the track's state
+directory, and polls every ten minutes for up to 24 hours. Each try requires the newest
+review's `VERDICT: PASS`, passing checks, and the human's `human-approved` label in the
+same command chain as the merge, so a later FIX review prevents merging under an old
+approval. On timeout it logs a note to `progress.log`; after resolving it, remove
+`state/merge-watcher` to restart.
 
 ```bash
-gh pr checks "$1" --json bucket -q 'length > 0 and all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
-  && gh pr view "$1" --json labels -q 'any(.labels[]; .name=="human-approved")' | grep -qx true \
-  && gh pr merge "$1" --merge
+#!/usr/bin/env bash
+set -uo pipefail
+s=$2
+for ((attempt=0; attempt<144; attempt++)); do
+  review=$(ls "$s"/review-r*.md 2>/dev/null | sort -V | tail -n 1)
+  [ "$(head -n 1 "$review" 2>/dev/null)" = "VERDICT: PASS" ] \
+    && gh pr checks "$1" --json bucket -q 'length > 0 and all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
+    && gh pr view "$1" --json labels -q 'any(.labels[]; .name=="human-approved")' | grep -qx true \
+    && gh pr merge "$1" --merge && exit 0
+  sleep 600
+done
+echo "$(date '+%F %H:%M %Z') [merge-watcher] $1 timed out after 24 hours; resolve review/checks/approval and remove state/merge-watcher to retry" \
+  | tee -a "$HOME/agent-runs/progress.log" >&2
+exit 1
 ```
