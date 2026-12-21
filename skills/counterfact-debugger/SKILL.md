@@ -115,19 +115,25 @@ Read `reference/failure-taxonomy.md` and `reference/reading-attribution.md`, the
 - Branch on `classification.failure_type`: `local` / `systemic` / `architectural_gap` /
   `feedback_amplification` / `no_failure`. Each implies a different fix shape.
 - **Respect the statistics.** Do not name a culprit whose Shapley CI (`shapley_cis`) straddles
-  zero or overlaps the runner-up's CI. If `attribution_method` fell back to Shapley because LOO
-  was inconclusive, or the top two overlap, raise `--num-simulations` and re-run rather than guess.
+  zero or overlaps the runner-up's CI. If the top CIs are still wide or overlapping, raise
+  `--num-simulations` and re-run rather than guess. A fallback to Shapley alone does not
+  require another run.
 - Use `per_classifier_shapley` to see *which quality dimension* the culprit hurts.
 - Treat `recommendations` as leads, not orders — translate them into a concrete code edit.
 
 ### 6. Propose the fix, then VERIFY
-Apply the smallest change that addresses the attributed agent. Then re-diagnose and confirm
-the attributed agent's negative contribution shrank and baseline quality rose:
+Apply the smallest change that addresses the culprit named in step 5. Then re-diagnose and
+confirm baseline quality rose with no new agent regressions. A negative culprit's drag must
+shrink; for a positive culprit, compare mean baseline-run classifier scores on the baseline's
+failing classifiers (or those below 0.8 if none failed): at least one must rise and none may fall.
+A candidate reporting `quality_gate` or `no_failure` resolves either culprit's movement.
+Missing scores or agent evidence mean movement cannot be judged.
 ```bash
-python scripts/verify.py --baseline report.json --candidate report_after.json
+python scripts/verify.py --baseline report.json --candidate report_after.json --agent NAME
 ```
-(Generate `report_after.json` by re-running step 4 after the edit.) Report the before/after
-deltas. If the culprit's score didn't move, the fix was wrong — say so and iterate.
+(Replace `NAME` with the culprit named in step 5; generate `report_after.json` by re-running
+step 4 after the edit.) Report the before/after deltas. If movement cannot be judged, gather
+the missing evidence; if the scores did not improve, revise the fix and iterate.
 
 ## Reference (read on demand)
 - `reference/practical-limits.md` — the four frictions and how to handle them. Read first.
@@ -142,4 +148,5 @@ deltas. If the culprit's score didn't move, the fix was wrong — say so and ite
 - `scripts/cf_diagnose.py` — load factory + inputs, wire `llm_fn`, run `diagnose` (which
   auto-ablates or severely-degrades each node by type), emit reports.
 - `scripts/llm_fn.py` — default Anthropic/Google LLM caller from env (importable + standalone).
-- `scripts/verify.py` — compare two diagnose reports to confirm a fix moved the attribution.
+- `scripts/verify.py --agent <the culprit named in step 5>` — compare two diagnose reports
+  to confirm a fix moved the culprit's attribution.

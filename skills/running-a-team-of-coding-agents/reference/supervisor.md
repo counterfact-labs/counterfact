@@ -30,7 +30,7 @@ For each track that is neither DONE nor BLOCKED:
 | CI failed on the pull request | Start a fix round from the failing checks' logs |
 | Pull request conflicts with the base | Merge the base branch in, rerun every check, review the merge diff |
 | Green, reviewed, no merge watcher | Start the merge watcher |
-| Third attempt on this track | Write BLOCKED with the reason and stop touching it |
+| Two failed fix rounds on this track | Write BLOCKED; ask to consolidate the rule in one owner |
 
 ## What it must never do
 
@@ -38,7 +38,7 @@ For each track that is neither DONE nor BLOCKED:
 - Merge without every check passing, checked in the same command as the merge.
 - Merge a change a user can see without the human's recorded approval (a label the merge checks for works well).
 - Rewrite expected test results to make a test pass.
-- Keep trying past three attempts. A stuck track gets a note, not a fourth round.
+- Keep trying past two failed fix rounds. A stuck track gets a consolidation note, not a third round.
 
 ## Sketch
 
@@ -60,20 +60,47 @@ while :; do
     case "$checks" in
       *pending*|"") continue ;;                              # wait for CI
       pass|pass,skipping|skipping,pass)
-        [ -e "$s/merge-watcher" ] || { touch "$s/merge-watcher"; tmux new -d -s "merge-$name" "bash $ROOT/merge-on-green.sh $pr"; } ;;
-      *)
-        if [ "$n" -ge 3 ]; then echo "CI still failing after 3 fix rounds" > "$s/BLOCKED"; note "$name BLOCKED"; continue; fi
-        echo $((n+1)) > "$s/attempts"; note "$name: fix round $((n+1))"
-        bash "$ROOT/fix-round.sh" "$name" ;;                  # builder fixes, reviewer re-reviews, script commits
+        review=$(ls "$s"/review-r*.md 2>/dev/null | sort -V | tail -n 1)
+        [ -n "$review" ] || continue                         # no review yet: wait
+        verdict=$(head -n 1 "$review" 2>/dev/null)
+        if [ "$verdict" = "VERDICT: PASS" ]; then
+          [ -e "$s/merge-watcher" ] || { touch "$s/merge-watcher"; tmux new -d -s "merge-$name" "bash \"$ROOT/merge-on-green.sh\" \"$pr\" \"$s\""; }
+          continue
+        fi ;;                                               # FIX or malformed verdict: fix round
     esac
+    if [ "$n" -ge 2 ]; then
+      echo "Two failed fix rounds; consolidate the rule in one owner before resuming" > "$s/BLOCKED"
+      note "$name BLOCKED"; continue
+    fi
+    echo $((n+1)) > "$s/attempts"; note "$name: fix round $((n+1))"
+    bash "$ROOT/fix-round.sh" "$name"                        # builder fixes, reviewer re-reviews, script commits
   done
   sleep 600
 done
 ```
 
-The merge watcher re-reads the checks immediately before merging and merges only if every one passed:
+The latest `state/review-rN.md` must start with `VERDICT: PASS`, as in `roles-and-briefs.md`.
+A track with no review file waits; a missing or malformed verdict starts a fix round
+under the same two-round limit. The merge watcher takes the PR and the track's state
+directory, and polls every ten minutes for up to 24 hours. Each try requires the newest
+review's `VERDICT: PASS`, passing checks, and the human's `human-approved` label in the
+same command chain as the merge, so a later FIX review prevents merging under an old
+approval. On timeout it logs a note to `progress.log`; after resolving it, remove
+`state/merge-watcher` to restart.
 
 ```bash
-gh pr checks "$1" --json bucket -q 'all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
-  && gh pr merge "$1" --merge
+#!/usr/bin/env bash
+set -uo pipefail
+s=$2
+for ((attempt=0; attempt<144; attempt++)); do
+  review=$(ls "$s"/review-r*.md 2>/dev/null | sort -V | tail -n 1)
+  [ "$(head -n 1 "$review" 2>/dev/null)" = "VERDICT: PASS" ] \
+    && gh pr checks "$1" --json bucket -q 'length > 0 and all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
+    && gh pr view "$1" --json labels -q 'any(.labels[]; .name=="human-approved")' | grep -qx true \
+    && gh pr merge "$1" --merge && exit 0
+  sleep 600
+done
+echo "$(date '+%F %H:%M %Z') [merge-watcher] $1 timed out after 24 hours; resolve review/checks/approval and remove state/merge-watcher to retry" \
+  | tee -a "$HOME/agent-runs/progress.log" >&2
+exit 1
 ```
