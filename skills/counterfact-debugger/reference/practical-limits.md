@@ -33,7 +33,7 @@ those effects happen on every re-run. There is no built-in sandbox.
     it will silently wipe the answer and skew the diagnosis.
 - **Scale `--num-simulations` to cost:** start at ~24–30; only raise it if attribution is
   inconclusive (see `reading-attribution.md`).
-- **Never run a diagnosis against production resources** without confirming with the user.
+- **Never run a diagnosis against production resources.** Point the factory at a sandbox or mock.
 
 ## 3. Attribution is only as good as the quality metric
 

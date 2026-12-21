@@ -15,7 +15,7 @@ The human keeps money, product direction, production risk, deploys, and every ch
 
 - You coordinate more than one agent, or one agent across sessions, on code that real users depend on.
 - Work runs while you are away (overnight builds, fix rounds, merge waits).
-- A feature fails review three times, the same decision appears in several modules, or bugs pass every check and still break in production.
+- A feature has two failed fix rounds, the same decision appears in several modules, or bugs pass every check and still break in production.
 - Spend is high and most of it is agents rereading context.
 
 Not for a one-off script or a throwaway prototype; the overhead only pays for itself on code you will maintain.
@@ -45,7 +45,7 @@ Not for a one-off script or a throwaway prototype; the overhead only pays for it
 | Starting a task | New worktree and branch; brief names the files, the tests, and what not to touch |
 | Review fails | Fix round from the review's findings only; rerun review on the new diff |
 | Second failed round on the same rule | Stop; find every place that answers the question; move it to one owner first |
-| Third attempt on any workstream | Supervisor stops and leaves a note for the human |
+| Two failed fix rounds on any workstream | Supervisor stops and leaves a note to consolidate the rule in one owner |
 | PR conflicts with the base branch | Merge the base in, rerun every check, then review the merge diff |
 | PR is green and reviewed | Merge in plan order, gating the merge on the check result in the same command |
 | Change is visible to users | Screenshot before and after; wait for explicit approval of that change |

@@ -30,7 +30,7 @@ For each track that is neither DONE nor BLOCKED:
 | CI failed on the pull request | Start a fix round from the failing checks' logs |
 | Pull request conflicts with the base | Merge the base branch in, rerun every check, review the merge diff |
 | Green, reviewed, no merge watcher | Start the merge watcher |
-| Third attempt on this track | Write BLOCKED with the reason and stop touching it |
+| Two failed fix rounds on this track | Write BLOCKED; ask to consolidate the rule in one owner |
 
 ## What it must never do
 
@@ -38,7 +38,7 @@ For each track that is neither DONE nor BLOCKED:
 - Merge without every check passing, checked in the same command as the merge.
 - Merge a change a user can see without the human's recorded approval (a label the merge checks for works well).
 - Rewrite expected test results to make a test pass.
-- Keep trying past three attempts. A stuck track gets a note, not a fourth round.
+- Keep trying past two failed fix rounds. A stuck track gets a consolidation note, not a third round.
 
 ## Sketch
 
@@ -60,9 +60,14 @@ while :; do
     case "$checks" in
       *pending*|"") continue ;;                              # wait for CI
       pass|pass,skipping|skipping,pass)
+        review=$(ls "$s"/review-r*.md 2>/dev/null | sort -V | tail -n 1)
+        [ -n "$review" ] && [ "$(head -n 1 "$review")" = "VERDICT: PASS" ] || continue
         [ -e "$s/merge-watcher" ] || { touch "$s/merge-watcher"; tmux new -d -s "merge-$name" "bash $ROOT/merge-on-green.sh $pr"; } ;;
       *)
-        if [ "$n" -ge 3 ]; then echo "CI still failing after 3 fix rounds" > "$s/BLOCKED"; note "$name BLOCKED"; continue; fi
+        if [ "$n" -ge 2 ]; then
+          echo "Two failed fix rounds; consolidate the rule in one owner before resuming" > "$s/BLOCKED"
+          note "$name BLOCKED"; continue
+        fi
         echo $((n+1)) > "$s/attempts"; note "$name: fix round $((n+1))"
         bash "$ROOT/fix-round.sh" "$name" ;;                  # builder fixes, reviewer re-reviews, script commits
     esac
@@ -71,9 +76,12 @@ while :; do
 done
 ```
 
-The merge watcher re-reads the checks immediately before merging and merges only if every one passed:
+The latest `state/review-rN.md` must start with `VERDICT: PASS`, as in `roles-and-briefs.md`.
+The merge watcher re-reads the checks and the human's `human-approved` label immediately
+before merging and requires both in the same command:
 
 ```bash
-gh pr checks "$1" --json bucket -q 'all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
+gh pr checks "$1" --json bucket -q 'length > 0 and all(.[]; .bucket=="pass" or .bucket=="skipping")' | grep -qx true \
+  && gh pr view "$1" --json labels -q 'any(.labels[]; .name=="human-approved")' | grep -qx true \
   && gh pr merge "$1" --merge
 ```
