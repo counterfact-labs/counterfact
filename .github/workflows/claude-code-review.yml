@@ -1,12 +1,18 @@
 name: Claude Code Review
 
 # Automatically review every pull request with Claude Code's code-review skill.
-# Setup (both required):
+# Setup (steps 1 and 2 are required for reviews):
 #   1. Add the repository secret ANTHROPIC_API_KEY (Settings -> Secrets and
 #      variables -> Actions).
+#      Arya must also add ANTHROPIC_API_KEY as a Dependabot secret in each repo
+#      (Settings -> Secrets and variables -> Dependabot). Dependabot reviews
+#      require this secret and fail when it is missing.
 #   2. Install the Claude GitHub app: https://github.com/apps/claude
 #      The app provides the token and the MCP tools the code-review skill uses to
 #      post inline review comments; without it the skill runs but cannot post.
+#   3. To enable automatic approvals, set CLAUDE_REVIEW_APPROVE=1 in repository
+#      variables (Settings -> Secrets and variables -> Actions -> Variables).
+#      Approvals are off when the variable is unset or has another value.
 
 on:
   pull_request:
@@ -18,25 +24,286 @@ permissions:
   issues: write
   id-token: write  # required by claude-code-action for OIDC token exchange
 
+# Newer pushes to a PR cancel its older runs.
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   review:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    env:
+      REVIEW_PULL: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}
+      REVIEW_ISSUE_COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+      REVIEW_VERDICT_FILE: claude-review-verdict.json
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
+
+      - name: Prepare review verdict and context
+        id: review_start
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/claude-review-verdict.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "$#" != 2 || -z "${2:-}" ]]; then
+            echo "Expected a result and a nonempty reason." >&2
+            exit 1
+          fi
+          case "$1" in
+            clean|issues|skipped) ;;
+            *) echo "Expected clean, issues, or skipped." >&2; exit 1 ;;
+          esac
+          # The caller can choose the result and reason, but never the reviewed SHA or output path.
+          jq -n --arg sha '${{ github.event.pull_request.head.sha }}' --arg result "$1" --arg reason "$2" \
+            '{sha: $sha, result: $result, reason: $reason}' > '${{ runner.temp }}/${{ env.REVIEW_VERDICT_FILE }}'
+          cat '${{ runner.temp }}/${{ env.REVIEW_VERDICT_FILE }}'
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/claude-review-verdict.sh"
+          # A failed, interrupted, or early-stopped review must never inherit a clean verdict.
+          "$RUNNER_TEMP/claude-review-verdict.sh" skipped 'The review has not examined the current diff.'
+
+          # Fetch feedback once with the workflow token; the model only needs to read these files.
+          gh api --paginate --slurp "$REVIEW_PULL/comments?per_page=100" > "$RUNNER_TEMP/claude-review-inline-comments.json"
+          inline_comment_ids=$(jq -c '[.[][] | .id]' "$RUNNER_TEMP/claude-review-inline-comments.json")
+          gh api --paginate --slurp "$REVIEW_PULL/reviews?per_page=100" > "$RUNNER_TEMP/claude-review-reviews.json"
+          # A pending review submitted during this run must still count as new feedback.
+          review_ids=$(jq -c '[.[][] | select(.state != "PENDING") | .id]' "$RUNNER_TEMP/claude-review-reviews.json")
+          gh api --paginate --slurp "$REVIEW_ISSUE_COMMENTS?per_page=100" > "$RUNNER_TEMP/claude-review-issue-comments.json"
+          issue_comment_ids=$(jq -c '[.[][] | .id]' "$RUNNER_TEMP/claude-review-issue-comments.json")
+
+          reviewed_head='${{ github.event.pull_request.head.sha }}'
+          previous_head=$(jq -r '[.[][] | select(.user.login == "claude[bot]" and .state != "PENDING" and
+            (.commit_id | type == "string"))] | sort_by(.submitted_at, .id) | last | .commit_id // empty' "$RUNNER_TEMP/claude-review-reviews.json")
+          range='full PR diff'
+          if [[ "$previous_head" =~ ^[0-9a-f]{40}$ && "$previous_head" != "$reviewed_head" ]] &&
+            git merge-base --is-ancestor "$previous_head" "$reviewed_head"; then
+            range="$previous_head..$reviewed_head"
+            # Checkout attributes must not select an external diff driver or text converter.
+            git diff --no-ext-diff --no-textconv "$range" -- > "$RUNNER_TEMP/claude-review-range.diff"
+          else
+            git diff --no-ext-diff --no-textconv '${{ github.event.pull_request.base.sha }}'"...$reviewed_head" -- > "$RUNNER_TEMP/claude-review-range.diff"
+          fi
+          printf '%s\n' "$range" > "$RUNNER_TEMP/claude-review-range.txt"
+          echo "inline_comment_ids=$inline_comment_ids" >> "$GITHUB_OUTPUT"
+          echo "review_ids=$review_ids" >> "$GITHUB_OUTPUT"
+          echo "issue_comment_ids=$issue_comment_ids" >> "$GITHUB_OUTPUT"
+
+          # Agent mode passes this prompt through. A run that stops early still counts as success, so always record a verdict:
+          # https://github.com/anthropics/claude-code-action/blob/bbf0250c9672175517039bce8e01e0ec1dfc7b23/src/modes/agent/index.ts#L109-L114
+          # The command stops at step 1 when Claude has already commented:
+          # https://github.com/anthropics/claude-plugins-official/blob/main/plugins/code-review/commands/code-review.md
+          # Keep the long prompt out of GitHub expressions and preserve its literal punctuation.
+          cat >> "$GITHUB_OUTPUT" <<'PROMPT'
+          prompt<<CLAUDE_REVIEW_PROMPT
+          Invoke the slash command below using the Skill tool. After it returns, including when it stops early, follow the workflow instructions and record its verdict. The workflow instructions below override the command where they describe re-reviews, summaries, and verdict recording.
+          /code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}
+          Review only head ${{ github.event.pull_request.head.sha }}. After the command finishes or stops early, always run the verdict writer below before ending your response.
+          A successful command or lack of posted comments does not mean a review was clean.
+          If the PR is closed, draft, or otherwise skipped without examining the current diff, record skipped.
+          If the command stops because Claude has already commented, do not end the review there:
+          use the Read tool to read all pages of prior feedback saved in ${{ runner.temp }}/claude-review-inline-comments.json, ${{ runner.temp }}/claude-review-reviews.json, and ${{ runner.temp }}/claude-review-issue-comments.json.
+          Read the selected range in ${{ runner.temp }}/claude-review-range.txt and examine its diff in ${{ runner.temp }}/claude-review-range.diff with the Read tool. Read the complete files, continuing past any truncated output.
+          The prepare step selected commits since the latest submitted claude[bot] review when its commit is an ancestor of head; otherwise it saved the full PR diff. Use gh pr view for PR context.
+          Use the command's review and validation criteria for this re-review, with relevant CLAUDE.md instructions and PR context.
+          Also recheck every earlier finding, including top-level PR comments, against the current head; an unresolved finding means issues even if its lines did not change again.
+          An Important finding means issues; never record clean while an Important finding remains.
+          Post new findings as inline comments using the command's tool; avoid duplicate comments. Never submit REQUEST_CHANGES or APPROVE yourself.
+          Never post a top-level summary comment, whether clean, issues, or skipped. The workflow posts and updates the summary after reading your verdict. Only post inline findings; new Claude comments or reviews block approval.
+          Only record clean after actually examining the selected diff and confirming earlier findings are fixed.
+          If unable to finish examining the diff, record skipped; never infer clean from silence, an early stop, or tool failure.
+          Record the range examined (full PR diff or previous SHA..head), the earlier findings checked, and why the result is clean, issues, or skipped in reason.
+          Run exactly this writer with two arguments: ${{ runner.temp }}/claude-review-verdict.sh <clean|issues|skipped> "<reason>".
+          It writes the fixed reviewed SHA and result to ${{ runner.temp }}/${{ env.REVIEW_VERDICT_FILE }}. Use this tool for the verdict; do not write the file directly.
+          Every early-stop path still needs a skipped verdict unless you completed the re-review above.
+          CLAUDE_REVIEW_PROMPT
+          PROMPT
 
       - name: Claude code review
+        id: review
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_bots: "dependabot[bot]"
+          # The official marketplace's reserved name rejects local checkouts.
+          # The pinned action requires URLs ending in .git, so it cannot accept a ref suffix:
+          # https://github.com/anthropics/claude-code-action/blob/bbf0250c9672175517039bce8e01e0ec1dfc7b23/base-action/src/install-plugins.ts#L3-L8
           plugin_marketplaces: "https://github.com/anthropics/claude-code.git"
           plugins: "code-review@claude-code-plugins"
-          prompt: "/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}"
-          claude_args: "--max-turns 20"
+          prompt: |
+            ${{ steps.review_start.outputs.prompt }}
+            Override any plugin exclusion of missing test coverage, pass this rule to every review and validation agent, and report an Important finding named "No test for the changed behaviour" when a PR changes behaviour (beyond docs, comments, config values, or dependency bumps) and adds or changes no test covering that behaviour.
+          # Keep full tool output out of public Actions logs.
+          show_full_output: false
+          # A re-review can follow the command's early stop, so allow a second review's turn budget.
+          # PR settings can contain hooks that would run with the Claude App token.
+          claude_args: >-
+            --setting-sources user
+            --max-turns 40 --allowedTools "Bash(${{ runner.temp }}/claude-review-verdict.sh:*)" "Read" "Bash(gh pr view:*)" "Bash(gh pr diff:*)" "mcp__github_inline_comment__create_inline_comment"
+
+      - name: Update review summary
+        if: always()
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          REVIEW_CONCLUSION: ${{ steps.review.conclusion }}
+          REVIEW_EXECUTION: ${{ steps.review.outputs.conclusion }}
+          REVIEW_INLINE_COMMENT_IDS: ${{ steps.review_start.outputs.inline_comment_ids }}
+          REVIEW_VERDICT_PATH: ${{ runner.temp }}/${{ env.REVIEW_VERDICT_FILE }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const marker = '<!-- counterfact-review-summary -->';
+            const sha = process.env.REVIEW_HEAD;
+            const short = sha.slice(0, 7);
+            const pull = { ...context.repo, pull_number: context.issue.number };
+            const issue = { ...context.repo, issue_number: context.issue.number };
+            const isCurrent = async () => (await github.rest.pulls.get(pull)).data.head.sha === sha;
+            if (!await isCurrent()) return;
+            let sentence = `Claude review: skipped for ${short} because the review did not complete.`;
+            try {
+              const files = await github.paginate(github.rest.pulls.listFiles, { ...pull, per_page: 100 });
+              if (files.some(file => [file.filename, file.previous_filename].includes('.github/workflows/claude-code-review.yml'))) {
+                sentence = `Claude review: skipped for ${short} because this pull request changes the review workflow, which the review cannot check.`;
+              } else if (process.env.REVIEW_CONCLUSION === 'success' && process.env.REVIEW_EXECUTION === 'success') {
+                const verdict = JSON.parse(require('node:fs').readFileSync(process.env.REVIEW_VERDICT_PATH, 'utf8'));
+                const baseline = JSON.parse(process.env.REVIEW_INLINE_COMMENT_IDS);
+                if (verdict?.sha === sha && ['clean', 'issues'].includes(verdict.result) &&
+                    typeof verdict.reason === 'string' && verdict.reason.length > 0 &&
+                    Array.isArray(baseline) && baseline.every(id => Number.isSafeInteger(id) && id >= 0)) {
+                  const comments = await github.paginate(github.rest.pulls.listReviewComments, { ...pull, per_page: 100 });
+                  const count = comments.filter(comment => comment.user?.login === 'claude[bot]' &&
+                    comment.commit_id === sha && !comment.in_reply_to_id && !baseline.includes(comment.id)).length;
+                  sentence = verdict.result === 'issues' || count > 0
+                    ? `Claude review: issues found in ${short}. ${count} inline ${count === 1 ? 'finding' : 'findings'} posted. See the inline comments.`
+                    : `Claude review: no issues found in ${short}.`;
+                }
+              }
+            } catch {
+              core.warning('The review verdict or inline findings could not be read.');
+            }
+            const body = `${marker}\n${sentence}`;
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const summaries = comments.filter(comment => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker));
+            if (!await isCurrent()) return;
+            if (summaries.length) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: summaries[0].id, body });
+              for (const duplicate of summaries.slice(1)) {
+                await github.rest.issues.deleteComment({ ...context.repo, comment_id: duplicate.id });
+              }
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
+
+      # Set CLAUDE_REVIEW_APPROVE=1 in repository variables to enable approvals.
+      # Create trusted approval code after the review model can no longer overwrite it.
+      - name: Prepare approval script
+        if: vars.CLAUDE_REVIEW_APPROVE == '1' && steps.review.conclusion == 'success' && steps.review.outputs.conclusion == 'success'
+        run: |
+          cat > "$RUNNER_TEMP/claude-approve.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${REVIEW_CONCLUSION:-}" != 'success' ]]; then
+            echo "Skipping approval because the review did not succeed (success required)."
+            exit 0
+          fi
+          reviewed_head='${{ github.event.pull_request.head.sha }}'
+          verdict='${{ runner.temp }}/${{ env.REVIEW_VERDICT_FILE }}'
+          if [[ ! -f "$verdict" ]]; then
+            echo "Skipping approval because the review verdict is missing."
+            exit 0
+          fi
+          # Slurp requires exactly one object; jq's default stream mode accepts multiple verdicts.
+          if ! jq -es 'length == 1 and (.[0] | type == "object" and
+            (.sha | type == "string") and (.result | IN("clean", "issues", "skipped")) and
+            (.reason | type == "string" and length > 0))' "$verdict" > /dev/null 2>&1; then
+            echo "Skipping approval because the review verdict is invalid."
+            exit 0
+          fi
+          if [[ "$(jq -r '.sha' "$verdict")" != "$reviewed_head" ]]; then
+            echo "Skipping approval because the verdict SHA does not match the reviewed head."
+            exit 0
+          fi
+          result=$(jq -r '.result' "$verdict")
+          if [[ "$result" != clean ]]; then
+            echo "Skipping approval because the review verdict is $result."
+            exit 0
+          fi
+          for baseline in "${REVIEW_INLINE_COMMENT_IDS:-}" "${REVIEW_REVIEW_IDS:-}" "${REVIEW_ISSUE_COMMENT_IDS:-}"; do
+            if ! jq -en --argjson ids "$baseline" \
+              '$ids | type == "array" and all(.[]; type == "number" and . >= 0 and . == floor)' > /dev/null 2>&1; then
+              echo "Skipping approval because a feedback baseline is missing or invalid."
+              exit 0
+            fi
+          done
+          pull='${{ env.REVIEW_PULL }}'
+          check_head() {
+            if ! current_head=$(gh api "$pull" --jq '.head.sha'); then
+              echo "Skipping approval because unable to read the PR head."
+              exit 0
+            fi
+            if [[ "$current_head" != "$reviewed_head" ]]; then
+              echo "Skipping approval because the PR head changed."
+              exit 0
+            fi
+          }
+          check_head
+          for kind in 'inline comments' reviews 'issue comments'; do
+            case "$kind" in
+              'inline comments') baseline="$REVIEW_INLINE_COMMENT_IDS"; endpoint="$pull/comments" ;;
+              reviews) baseline="$REVIEW_REVIEW_IDS"; endpoint="$pull/reviews" ;;
+              'issue comments') baseline="$REVIEW_ISSUE_COMMENT_IDS"; endpoint='${{ env.REVIEW_ISSUE_COMMENTS }}' ;;
+            esac
+            if ! feedback=$(gh api --paginate --slurp "$endpoint?per_page=100"); then
+              echo "Skipping approval because unable to read PR $kind."
+              exit 0
+            fi
+            # IDs avoid clock skew and distinguish this run's feedback from an earlier review.
+            if ! count=$(jq --argjson baseline "$baseline" \
+              'if type == "array" and all(.[]; type == "array" and all(.[];
+                type == "object" and (.id | type == "number") and (.user.login | type == "string"))) then
+                [.[][] | select(.user.login == "claude[bot]") |
+                  select(.id as $id | $baseline | index($id) | not)] | length
+              else error("Invalid feedback") end' <<< "$feedback" 2>/dev/null); then
+              echo "Skipping approval because invalid feedback was returned for PR $kind."
+              exit 0
+            fi
+            if (( count > 0 )); then
+              echo "Skipping approval because claude[bot] posted new $kind during this review."
+              exit 0
+            fi
+          done
+          # Feedback lookups can take several requests; check for a new push again before posting.
+          check_head
+          gh api --method POST "$pull/reviews" \
+            -f event=APPROVE \
+            -f commit_id="$reviewed_head" \
+            -f body="Automated review by the Claude code-review workflow of commit $reviewed_head. The review found no issues."
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/claude-approve.sh"
+
+      # Each action revokes its App token at the end; approval uses a fresh action's token.
+      # The pinned action declares outputs.conclusion as its execution status:
+      # https://github.com/anthropics/claude-code-action/blob/bbf0250c9672175517039bce8e01e0ec1dfc7b23/action.yml#L177-L180
+      # Avoid another model call after failure; the script repeats that check for safe direct runs.
+      - name: Claude approve
+        if: vars.CLAUDE_REVIEW_APPROVE == '1' && steps.review.conclusion == 'success' && steps.review.outputs.conclusion == 'success'
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        env:
+          REVIEW_INLINE_COMMENT_IDS: ${{ steps.review_start.outputs.inline_comment_ids }}
+          REVIEW_REVIEW_IDS: ${{ steps.review_start.outputs.review_ids }}
+          REVIEW_ISSUE_COMMENT_IDS: ${{ steps.review_start.outputs.issue_comment_ids }}
+          REVIEW_CONCLUSION: ${{ steps.review.outputs.conclusion }}
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_bots: "dependabot[bot]"
+          prompt: "Run ${{ runner.temp }}/claude-approve.sh and do nothing else."
+          claude_args: >-
+            --setting-sources user
+            --max-turns 3 --permission-mode dontAsk --tools "Bash" --strict-mcp-config
+            --allowedTools "Bash(${{ runner.temp }}/claude-approve.sh)"
